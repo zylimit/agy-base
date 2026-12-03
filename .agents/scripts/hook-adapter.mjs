@@ -24,15 +24,19 @@ import {
 } from './gen-agents.mjs';
 import {
   checkDangerousCommand,
-  checkSecretExfil,
-  isSafePowerShellEnvCommand,
+  checkSecretExfilWithMeta,
 } from './ps-floor.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const OWN_ROOT = path.resolve(SCRIPT_DIR, '..', '..');
 const STDIN_WAIT_MAX_MS = 3000;
 const STDIN_RETRY_MS = 5;
 const PROMPT_CACHE_TTL_MS = 24 * 3600 * 1000;
 const PROMPT_CACHE_MAX = 50;
+const ADVISE_QUEUE_TTL_MS = 30 * 60 * 1000;
+const ADVISE_QUEUE_MAX_ITEMS = 5;
+const ADVISE_QUEUE_MAX_CONVS = 50;
+const ADVISE_TEXT_MAX_CHARS = 2000;
 const STOP_MAX_EXECUTIONS = 3;
 
 const RELEASE_REMINDER_CTX = '📋 发布前置提醒（agy-release-gate）：① 打包前必过全量测试卡点并附真实运行输出；② fast 档绝不豁免发布卡点；③ 部署后独立核查部署三件套（构建时间戳+tag / 健康检查端点 / live 冒烟）。';
@@ -154,7 +158,37 @@ function resolveProjectRoot(ev) {
   if (typeof safeEv.cwd === 'string' && safeEv.cwd.trim() && fs.existsSync(safeEv.cwd)) {
     return findNearestScaffoldRoot(safeEv.cwd) || path.resolve(safeEv.cwd);
   }
-  return path.resolve(SCRIPT_DIR, '..', '..');
+  return OWN_ROOT;
+}
+
+export function findPrimaryAdapterWorkspace(ev) {
+  if (!Array.isArray(ev?.workspacePaths) || ev.workspacePaths.length === 0) return null;
+  for (const rawWs of ev.workspacePaths) {
+    if (typeof rawWs !== 'string' || !rawWs.trim()) continue;
+    const ws = path.resolve(rawWs.trim());
+    const adapterFile = path.join(ws, '.agents', 'scripts', 'hook-adapter.mjs');
+    const hooksFile = path.join(ws, '.agents', 'hooks.json');
+    try {
+      if (!fs.existsSync(adapterFile) || !fs.statSync(adapterFile).isFile()) continue;
+      if (!fs.existsSync(hooksFile) || !fs.statSync(hooksFile).isFile()) continue;
+      const hooksText = fs.readFileSync(hooksFile, 'utf8');
+      if (!hooksText.includes('hook-adapter.mjs')) continue;
+      return ws;
+    } catch {
+      /* ignore unreadable workspace */
+    }
+  }
+  return null;
+}
+
+export function shouldYieldToPrimaryAdapter(ev, _ignoredRoot = undefined, opts = undefined) {
+  if (!Array.isArray(ev?.workspacePaths) || ev.workspacePaths.length <= 1) return false;
+  const primaryWs = findPrimaryAdapterWorkspace(ev);
+  if (!primaryWs) return false;
+  const ownRoot = (opts && typeof opts === 'object' && typeof opts.ownRoot === 'string' && opts.ownRoot)
+    ? opts.ownRoot
+    : OWN_ROOT;
+  return !sameDir(ownRoot, primaryWs);
 }
 
 // ---------------------------------------------------------------------------
@@ -380,11 +414,9 @@ function appendGateBlockLog(root, hookName, reason) {
     const line = `${ts}\t${hookName}\t${firstLine}\n`;
     const claudeDir = path.join(root, '.claude');
     if (fs.existsSync(claudeDir) && fs.statSync(claudeDir).isDirectory()) {
-      for (const sub of ['.runtime', 'evidence']) {
-        const d = path.join(claudeDir, sub);
-        fs.mkdirSync(d, { recursive: true });
-        fs.appendFileSync(path.join(d, 'gate-block.log'), line, 'utf8');
-      }
+      const evDir = path.join(claudeDir, 'evidence');
+      fs.mkdirSync(evDir, { recursive: true });
+      fs.appendFileSync(path.join(evDir, 'gate-block.log'), line, 'utf8');
     } else {
       const agyRuntime = path.join(root, '.agents', '.runtime');
       fs.mkdirSync(agyRuntime, { recursive: true });
@@ -530,38 +562,186 @@ function readPendingReviewFiles(root) {
   }
 }
 
+function writeFileAtomic(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (e) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      /* ignore tmp cleanup error */
+    }
+    if (e && (e.code === 'EPERM' || e.code === 'EBUSY' || e.code === 'EXDEV')) {
+      fs.writeFileSync(filePath, content, 'utf8');
+    } else {
+      throw e;
+    }
+  }
+}
+
+function promptCachePath(root) {
+  const runtimeSub = fs.existsSync(path.join(root, '.claude')) ? ['.claude', '.runtime'] : ['.agents', '.runtime'];
+  return path.join(root, ...runtimeSub, 'agy-last-prompt.json');
+}
+
+function readPromptCache(root) {
+  const cacheFile = promptCachePath(root);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch {
+    /* first run or corrupt cache */
+  }
+  return {};
+}
+
+function writePromptCacheEntry(root, cid, patch) {
+  const cacheFile = promptCachePath(root);
+  const now = Date.now();
+  const cache = readPromptCache(root);
+  const next = {};
+  const entries = Object.entries(cache)
+    .filter(([k, v]) => k !== cid && v && typeof v.ts === 'number' && (now - v.ts) < PROMPT_CACHE_TTL_MS)
+    .sort((a, b) => b[1].ts - a[1].ts)
+    .slice(0, PROMPT_CACHE_MAX - 1);
+  for (const [k, v] of entries) next[k] = v;
+  const prev = (cache[cid] && typeof cache[cid] === 'object') ? cache[cid] : {};
+  next[cid] = { ...prev, ...patch, ts: now };
+
+  try {
+    writeFileAtomic(cacheFile, JSON.stringify(next) + '\n');
+  } catch {
+    /* fail-open */
+  }
+}
+
 // PreInvocation 去重：同一 conversationId 同一条 lastUserInput 只触发一次 detect-feedback-signal
 function shouldRunPromptCheck(root, conversationId, prompt) {
   const cid = String(conversationId || 'default');
   const sig = crypto.createHash('sha256').update(prompt).digest('hex');
-  const runtimeSub = fs.existsSync(path.join(root, '.claude')) ? ['.claude', '.runtime'] : ['.agents', '.runtime'];
-  const cacheFile = path.join(root, ...runtimeSub, 'agy-last-prompt.json');
+  const cache = readPromptCache(root);
   const now = Date.now();
-  let cache = {};
-  try {
-    const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) cache = parsed;
-  } catch {
-    /* first run or corrupt cache */
+  if (cache[cid] && cache[cid].sig === sig && typeof cache[cid].ts === 'number' && (now - cache[cid].ts) < PROMPT_CACHE_TTL_MS) {
+    return false;
   }
+  writePromptCacheEntry(root, cid, { sig, relSig: null });
+  return true;
+}
 
-  if (cache[cid] && cache[cid].sig === sig) return false;
+// /release-builder 去重：同一 conversationId 同一 (prompt, sorted pending) 组合只触发一次，跨轮或状态变化立即重新触发
+function shouldRunReleaseGate(root, conversationId, prompt, pending) {
+  const cid = String(conversationId || 'default');
+  const canonicalPending = [...pending].sort().join('\n');
+  const relSig = crypto.createHash('sha256').update(`${prompt}\0${canonicalPending}`).digest('hex');
+  const cache = readPromptCache(root);
+  const now = Date.now();
+  if (cache[cid] && cache[cid].relSig === relSig && typeof cache[cid].ts === 'number' && (now - cache[cid].ts) < PROMPT_CACHE_TTL_MS) {
+    return false;
+  }
+  writePromptCacheEntry(root, cid, { sig: null, relSig });
+  return true;
+}
 
-  const next = {};
-  const entries = Object.entries(cache)
-    .filter(([, v]) => v && typeof v.ts === 'number' && (now - v.ts) < PROMPT_CACHE_TTL_MS)
-    .sort((a, b) => b[1].ts - a[1].ts)
-    .slice(0, PROMPT_CACHE_MAX - 1);
-  for (const [k, v] of entries) next[k] = v;
-  next[cid] = { sig, ts: now };
+// 跨步 advise 队列：PreToolUse / Stop 非阻断提醒入队至 .agents/.runtime/pending-advise.json，下次主 Agent PreInvocation 消费注入
+function adviseQueuePath(root) {
+  return path.join(root, '.agents', '.runtime', 'pending-advise.json');
+}
 
+function readAdviseQueue(root) {
   try {
-    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-    fs.writeFileSync(cacheFile, JSON.stringify(next) + '\n', 'utf8');
+    const parsed = JSON.parse(fs.readFileSync(adviseQueuePath(root), 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch {
+    /* absent or corrupt */
+  }
+  return {};
+}
+
+function writeAdviseQueue(root, queue) {
+  const file = adviseQueuePath(root);
+  try {
+    writeFileAtomic(file, JSON.stringify(queue) + '\n');
   } catch {
     /* fail-open */
   }
-  return true;
+}
+
+function pruneAdviseQueue(rawQueue, now) {
+  const entries = [];
+  for (const [cid, rec] of Object.entries(rawQueue)) {
+    if (!rec || !Array.isArray(rec.items)) continue;
+    const liveItems = rec.items.filter(
+      (it) =>
+        it &&
+        typeof it.source === 'string' &&
+        typeof it.text === 'string' &&
+        it.text.trim() !== '' &&
+        typeof it.ts === 'number' &&
+        (now - it.ts) < ADVISE_QUEUE_TTL_MS,
+    );
+    if (liveItems.length === 0) continue;
+    const latestTs = liveItems.reduce((m, it) => Math.max(m, it.ts), 0);
+    entries.push([cid, { ts: latestTs, items: liveItems.slice(-ADVISE_QUEUE_MAX_ITEMS) }]);
+  }
+  entries.sort((a, b) => b[1].ts - a[1].ts);
+  const pruned = {};
+  for (const [cid, rec] of entries.slice(0, ADVISE_QUEUE_MAX_CONVS)) {
+    pruned[cid] = rec;
+  }
+  return pruned;
+}
+
+function enqueuePendingAdvise(root, conversationId, source, text) {
+  let cleanText = String(text || '').trim();
+  if (!cleanText) return;
+  if (cleanText.length > ADVISE_TEXT_MAX_CHARS) {
+    cleanText = `${cleanText.slice(0, ADVISE_TEXT_MAX_CHARS - 3)}...`;
+  }
+  const cid = String(conversationId || 'default');
+  const now = Date.now();
+  const sig = crypto.createHash('sha256').update(`${source}\0${cleanText}`).digest('hex');
+  const queue = pruneAdviseQueue(readAdviseQueue(root), now);
+  const existing = queue[cid] ? [...queue[cid].items] : [];
+  const dupIdx = existing.findIndex((it) => it.sig === sig);
+  if (dupIdx >= 0) {
+    existing[dupIdx] = { ...existing[dupIdx], ts: now };
+    queue[cid] = { ts: now, items: existing };
+  } else {
+    existing.push({ source, text: cleanText, sig, ts: now });
+    queue[cid] = { ts: now, items: existing.slice(-ADVISE_QUEUE_MAX_ITEMS) };
+  }
+  writeAdviseQueue(root, pruneAdviseQueue(queue, now));
+}
+
+const STOP_GATE_REVIEW_ADVISE_RE = /待审文件|待审清单|\.needs-review|pending review|stop-gate pending/i;
+
+function drainPendingAdvises(root, conversationId) {
+  const cid = String(conversationId || 'default');
+  const now = Date.now();
+  const raw = readAdviseQueue(root);
+  if (Object.keys(raw).length === 0) return [];
+  const queue = pruneAdviseQueue(raw, now);
+  const rec = queue[cid];
+  const popped = rec ? rec.items : [];
+  if (rec) {
+    delete queue[cid];
+    writeAdviseQueue(root, queue);
+  } else if (Object.keys(queue).length !== Object.keys(raw).length) {
+    writeAdviseQueue(root, queue);
+  }
+  if (popped.length === 0) return [];
+
+  let pendingReviewCount = null;
+  return popped.filter((it) => {
+    if (it.source === 'stop-gate' && STOP_GATE_REVIEW_ADVISE_RE.test(it.text)) {
+      if (pendingReviewCount === null) pendingReviewCount = readPendingReviewFiles(root).length;
+      if (pendingReviewCount === 0) return false;
+    }
+    return true;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -618,37 +798,34 @@ function handlePreInvocation(root, ev, ceilingValue) {
     return;
   }
   const prompt = String(ev.lastUserInput || '');
+  const msgs = [];
 
-  // ③ Compensate missing `UserPromptExpansion` (`release-gate.mjs`) on `/release-builder` BEFORE prompt dedup!
+  // Drain any queued advises from prior PreToolUse / Stop hooks for this conversation
+  const advises = drainPendingAdvises(root, ev.conversationId);
+  for (const item of advises) {
+    msgs.push(`📋 治理提醒（${item.source}）：${item.text}`);
+  }
+
+  // ③ Compensate missing `UserPromptExpansion` (`release-gate.mjs`) on `/release-builder`, deduplicated per (prompt, pending)
   if (/(?:^|\s)\/release-builder(?:\s|$)/.test(prompt)) {
     const pending = readPendingReviewFiles(root);
-    if (pending.length > 0) {
-      const blockMsg = [
-        `⛔ [agy-release-gate] 发布前置阻断警告：检测到 .claude/.needs-review 仍有 ${pending.length} 个待审文件未清零（${pending.slice(0, 10).join('、')}${pending.length > 10 ? ' 等' : ''}）！`,
-        'Antigravity 无 UserPromptExpansion 硬拦截事件，主 Agent 严禁在待审未清时推进 /release-builder 发布流程：请立即停止发布，先派独立 code-reviewer 完成审查闭环（通过后写入 clean），再重新执行 /release-builder。',
-      ].join('\n');
-      appendGateBlockLog(root, 'agy-release-gate', blockMsg);
-      emit({
-        injectSteps: [
-          { systemMessage: { systemMessage: blockMsg } },
-        ],
-      });
-      return;
+    if (shouldRunReleaseGate(root, ev.conversationId, prompt, pending)) {
+      if (pending.length > 0) {
+        const blockMsg = [
+          `⛔ [agy-release-gate] 发布前置阻断警告：检测到 .claude/.needs-review 仍有 ${pending.length} 个待审文件未清零（${pending.slice(0, 10).join('、')}${pending.length > 10 ? ' 等' : ''}）！`,
+          'Antigravity 无 UserPromptExpansion 硬拦截事件，主 Agent 严禁在待审未清时推进 /release-builder 发布流程：请立即停止发布，先派独立 code-reviewer 完成审查闭环（通过后写入 clean），再重新执行 /release-builder。',
+        ].join('\n');
+        appendGateBlockLog(root, 'agy-release-gate', blockMsg);
+        msgs.push(blockMsg);
+      } else {
+        msgs.push(RELEASE_REMINDER_CTX);
+      }
     }
-    emit({
-      injectSteps: [
-        { systemMessage: { systemMessage: RELEASE_REMINDER_CTX } },
-      ],
-    });
-    return;
+  } else if (shouldRunPromptCheck(root, ev.conversationId, prompt)) {
+    const r = runClaudeHook(root, 'detect-feedback-signal', { prompt }, 5000, ceilingValue);
+    msgs.push(...extractContext(r.json));
   }
 
-  if (!shouldRunPromptCheck(root, ev.conversationId, prompt)) {
-    emit({});
-    return;
-  }
-  const r = runClaudeHook(root, 'detect-feedback-signal', { prompt }, 5000, ceilingValue);
-  const msgs = extractContext(r.json);
   if (msgs.length) {
     emit({
       injectSteps: [
@@ -712,6 +889,12 @@ function handlePreToolUse(root, ev, rawStdin, gs, ceilingValue) {
       emit({ decision: 'deny', reason: cleanReason(r.stderr || r.stdout, 'no-direct-code-guard 拦截') });
       return;
     }
+    if (!subagent && r.status === 0) {
+      const adviseText = r.stderr.trim() || extractContext(r.json).join('\n');
+      if (adviseText) {
+        enqueuePendingAdvise(root, ev.conversationId, 'no-direct-code-guard', adviseText);
+      }
+    }
     emit({ decision: 'allow' });
     return;
   }
@@ -728,16 +911,13 @@ function handlePreToolUse(root, ev, rawStdin, gs, ceilingValue) {
       return;
     }
 
-    const secretHit = checkSecretExfil(cmd);
+    const { reason: secretHit, skipLegacyPosixSecretGuard } = checkSecretExfilWithMeta(cmd);
     if (secretHit) {
       const reason = `⛔ [secret-exfil-guard] ${secretHit}`;
       appendGateBlockLog(root, 'secret-exfil-guard', secretHit);
       emit({ decision: 'deny', reason });
       return;
     }
-
-    // F-05.1: Skip POSIX-only `secret-exfil-guard.mjs` when verified safe PowerShell `.env` metadata/sample-copy
-    const skipPosixSecretGuard = isSafePowerShellEnvCommand(cmd);
 
     const payload = {
       tool_name: 'Bash',
@@ -756,7 +936,7 @@ function handlePreToolUse(root, ev, rawStdin, gs, ceilingValue) {
     }
 
     const bashHooks = [
-      ...(skipPosixSecretGuard ? [] : [['secret-exfil-guard', root, 5000, ceilingValue]]),
+      ...(skipLegacyPosixSecretGuard ? [] : [['secret-exfil-guard', root, 5000, ceilingValue]]),
       ['dangerous-pkill-guard', root, 5000, ceilingValue],
       ['pre-commit-check', commitRoot, 30000, commitCeiling],
       ['kill-dev-ports', root, 10000, ceilingValue],
@@ -800,6 +980,12 @@ function handlePreToolUse(root, ev, rawStdin, gs, ceilingValue) {
     if (r.status === 2) {
       emit({ decision: 'deny', reason: cleanReason(r.stderr || r.stdout, 'tdd-gate 拦截') });
       return;
+    }
+    if (!subagent && r.status === 0) {
+      const adviseText = extractContext(r.json).join('\n') || r.stderr.trim();
+      if (adviseText) {
+        enqueuePendingAdvise(root, ev.conversationId, 'tdd-gate', adviseText);
+      }
     }
     emit({ decision: 'allow' });
     return;
@@ -879,7 +1065,11 @@ function handleStop(root, ev, gs, ceilingValue) {
       if (o.decision === 'block' && o.reason) {
         blockReasons.push(String(o.reason));
       } else if (o.systemMessage) {
-        say(`[agy-stop-advise] ${o.systemMessage}`);
+        const sysText = String(o.systemMessage).trim();
+        if (sysText) {
+          say(`[agy-stop-advise] ${sysText}`);
+          enqueuePendingAdvise(root, ev.conversationId, name, sysText);
+        }
       }
     }
   }
@@ -897,6 +1087,14 @@ if (isMain) {
   const ev = parseStdinJson(rawStdin);
   const safeEv = ev || {};
   const mode = process.argv[2] || String(safeEv.hookEventName || '');
+  if (shouldYieldToPrimaryAdapter(safeEv)) {
+    if (mode === 'PreToolUse' || mode === 'Stop') {
+      emit({ decision: 'allow' });
+    } else {
+      emit({});
+    }
+    process.exit(0);
+  }
   const root = resolveProjectRoot(safeEv);
   const gs = inspectGitState(root);
   const ceilingValue = applyGitCeilingIfInherited(root, gs);

@@ -237,22 +237,31 @@ function parseDoctorArgs(argv) {
       jsonMode = true;
     } else if (a === '--source-check') {
       sourceCheck = true;
-    } else if (a === '--root') {
+    } else if (a === '--root' || a === '--target') {
       const next = argv[++i];
       if (!next || next.startsWith('-')) {
-        process.stderr.write('doctor: --root requires a directory path\n');
+        process.stderr.write(`doctor: ${a} requires a directory path\n`);
+        process.exit(2);
+      }
+      if (rootArg !== null) {
+        process.stderr.write(`doctor: duplicate target directory argument: ${a} ${next}\n`);
         process.exit(2);
       }
       rootArg = next;
-    } else if (a.startsWith('--root=')) {
-      const val = a.slice(7);
+    } else if (a.startsWith('--root=') || a.startsWith('--target=')) {
+      const eq = a.indexOf('=');
+      const val = a.slice(eq + 1);
       if (!val) {
-        process.stderr.write('doctor: --root= requires a non-empty directory path\n');
+        process.stderr.write(`doctor: ${a.slice(0, eq + 1)} requires a non-empty directory path\n`);
+        process.exit(2);
+      }
+      if (rootArg !== null) {
+        process.stderr.write(`doctor: duplicate target directory argument: ${a}\n`);
         process.exit(2);
       }
       rootArg = val;
     } else if (a === '-h' || a === '--help') {
-      process.stdout.write('usage: node .agents/scripts/doctor.mjs [target-dir] [--root <dir>] [--source-check] [--json]\n');
+      process.stdout.write('usage: node .agents/scripts/doctor.mjs [target-dir] [--target <dir>] [--root <dir>] [--source-check] [--json]\n');
       process.exit(0);
     } else if (a.startsWith('-')) {
       process.stderr.write(`doctor: unknown option: ${a}\n`);
@@ -267,7 +276,9 @@ function parseDoctorArgs(argv) {
   return {
     jsonMode,
     sourceCheck,
-    rootArg: rootArg !== null ? rootArg : resolveDefaultDoctorRoot(),
+    rootArg: rootArg !== null
+      ? rootArg
+      : (sourceCheck ? path.resolve(SCRIPT_DIR, '..', '..') : resolveDefaultDoctorRoot()),
   };
 }
 
@@ -457,13 +468,25 @@ export function runDoctor(rawTarget, { jsonMode = false, sourceCheck = false } =
   if (fs.existsSync(hostRulePath) && fs.statSync(hostRulePath).isFile()) {
     const buf = fs.readFileSync(hostRulePath);
     const text = buf.toString('utf8');
-    if (!/trigger:\s*always_on/.test(text)) {
-      bad('.agents/rules/cc-base-agy-host.md 缺少 trigger: always_on');
-    } else if (buf.length >= HOST_RULE_MAX_BYTES) {
-      bad(`.agents/rules/cc-base-agy-host.md 体积超限（${buf.length}B >= ${HOST_RULE_MAX_BYTES}B 上限）`);
-    } else if (buf.length === 0) {
+    let hostOk = true;
+    if (buf.length === 0) {
       bad('.agents/rules/cc-base-agy-host.md 内容为空');
+      hostOk = false;
     } else {
+      if (!/trigger:\s*always_on/.test(text)) {
+        bad('.agents/rules/cc-base-agy-host.md 缺少 trigger: always_on');
+        hostOk = false;
+      }
+      if (/@\[[^\]]*\]\([^)]+\)/.test(text)) {
+        bad('.agents/rules/cc-base-agy-host.md 禁止包含 @[...](...) 文件内联语法（Antigravity 即使在反引号内也会展开，导致超过 24000B 单规则上限截断与上下文双倍注入）');
+        hostOk = false;
+      }
+      if (buf.length >= HOST_RULE_MAX_BYTES) {
+        bad(`.agents/rules/cc-base-agy-host.md 体积超限（${buf.length}B >= ${HOST_RULE_MAX_BYTES}B 上限）`);
+        hostOk = false;
+      }
+    }
+    if (hostOk) {
       ok(`.agents/rules/cc-base-agy-host.md 存在且体积合规（${buf.length}B < ${HOST_RULE_MAX_BYTES}B）`);
     }
   } else {
@@ -604,6 +627,8 @@ export function runDoctor(rawTarget, { jsonMode = false, sourceCheck = false } =
       const expandedEst = claudeSize + ruleSize;
       if (expandedEst > INLINE_RULE_BUDGET_BYTES) {
         note(`.claude/CLAUDE.md 展开预估 ${expandedEst}B 超过 ${INLINE_RULE_BUDGET_BYTES}B 槽位上限，留意宿主截断`);
+      } else if (expandedEst >= 22000) {
+        note(`.claude/CLAUDE.md 展开预估 ${expandedEst}B 接近 ${INLINE_RULE_BUDGET_BYTES}B 单规则上限，剩余 ${INLINE_RULE_BUDGET_BYTES - expandedEst}B`);
       }
       ok(`.claude/CLAUDE.md 主控宪法存在（${claudeSize}B）`);
     } else {
@@ -708,6 +733,56 @@ export function runDoctor(rawTarget, { jsonMode = false, sourceCheck = false } =
           bad('.agents/agents/*.md 与 .claude/agents/*.md 联合指纹不一致（需重跑 gen-agents.mjs 或触发 SessionStart 自愈）');
         } else {
           ok(`.agents/agents/*.md 子代理齐全且内部工具名合法（共 ${agentsCount} 个角色，指纹同步）`);
+        }
+      }
+    }
+
+    // Advisory check: `.agents/` gitignore status inside owned/tracked git repositories (skip F-03 outer parent .git)
+    if (whichCmd('git')) {
+      const topRes = spawnSync('git', ['-C', root, 'rev-parse', '--show-toplevel'], {
+        shell: false,
+        windowsHide: true,
+        encoding: 'utf8',
+        timeout: 5000,
+      });
+      const topLevel = topRes.status === 0 ? String(topRes.stdout || '').trim() : '';
+      if (topLevel) {
+        let ownedOrTrackedRepo = sameRealDir(topLevel, root);
+        if (!ownedOrTrackedRepo) {
+          const trkSub = spawnSync('git', ['-C', root, 'ls-files', '--error-unmatch', '.'], {
+            shell: false,
+            windowsHide: true,
+            encoding: 'utf8',
+            timeout: 5000,
+          });
+          ownedOrTrackedRepo = trkSub.status === 0;
+        }
+        if (ownedOrTrackedRepo) {
+          const ignDir = spawnSync('git', ['-C', root, 'check-ignore', '-q', '.agents'], {
+            shell: false,
+            windowsHide: true,
+            encoding: 'utf8',
+            timeout: 5000,
+          });
+          const ignHooks = ignDir.status === 0
+            ? ignDir
+            : spawnSync('git', ['-C', root, 'check-ignore', '-q', '.agents/hooks.json'], {
+                shell: false,
+                windowsHide: true,
+                encoding: 'utf8',
+                timeout: 5000,
+              });
+          if (ignDir.status !== 0 && ignHooks.status !== 0) {
+            const trk = spawnSync('git', ['-C', root, 'ls-files', '.agents'], {
+              shell: false,
+              windowsHide: true,
+              encoding: 'utf8',
+              timeout: 5000,
+            });
+            if (trk.status === 0 && String(trk.stdout || '').trim() === '') {
+              note('建议将 /.agents/ 加入 .gitignore：未忽略时 Antigravity 内部补丁器会对目录软链 .agents/skills 报 E repo.go:478，且 cc-base three-file-sync-gate 会将 .agents/* 误报为未同步代码改动');
+            }
+          }
         }
       }
     }

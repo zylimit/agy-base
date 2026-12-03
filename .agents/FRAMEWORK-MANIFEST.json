@@ -15,8 +15,8 @@
     },
     {
       "path": ".agents/rules/cc-base-agy-host.md",
-      "sha256": "10c9dffe3e40a2d1bb123d4dd2f65cf850154245c6b10358ee34bf0537c2617d",
-      "bytes": 5668
+      "sha256": "4c903582970bac9d416e869211c77655038dd08361e2d62df4b312dafded865b",
+      "bytes": 5818
     },
     {
       "path": ".agents/rules/cc-base-claude.md",
@@ -25,8 +25,8 @@
     },
     {
       "path": ".agents/scripts/doctor.mjs",
-      "sha256": "e07ca783ec0aba227bfc3083dec722935ab64307c2f6d2cf6104eef836d7fdf1",
-      "bytes": 27629
+      "sha256": "e5ce1772eaa6d5e83ffd0871c14e62eb654d6a64b29e600f47ac19c90567141e",
+      "bytes": 30780
     },
     {
       "path": ".agents/scripts/gen-agents.mjs",
@@ -35,13 +35,13 @@
     },
     {
       "path": ".agents/scripts/hook-adapter.mjs",
-      "sha256": "67bdd3c213d98c4a8f722e222866259bffaf9f4a5fa9a45ed163d0a4fa1cdaae",
-      "bytes": 33453
+      "sha256": "2dad13d95e763dba32763f47e9cab3008b04b239a61f6e8600edeeb9192db19b",
+      "bytes": 41002
     },
     {
       "path": ".agents/scripts/ps-floor.mjs",
-      "sha256": "937c9b668353eabce165c7b0d71077e1f2251b17e77f22ada1067d9f6da74e8b",
-      "bytes": 51431
+      "sha256": "20507ea2dcd1ee8186513255ea3155dccfac0c5e2bec9ee895f3b2ad72bf8f23",
+      "bytes": 79098
     },
     {
       "path": ".agents/skills.json",

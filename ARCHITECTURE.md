@@ -43,17 +43,19 @@ agy-base/
 
 ## 3. Hook 桥接与防护矩阵（`hook-adapter.mjs`）
 
+> **多工作区去重让位**：多工作区并开时，入口先调用 `shouldYieldToPrimaryAdapter` 直接按 `workspacePaths` 顺序查找首个同时存在 `.agents/scripts/hook-adapter.mjs` 与引用它的 `.agents/hooks.json` 的主工作区；非主工作区适配器在所有事件上直接让位放行（`PreToolUse` / `Stop` 返回 `{"decision":"allow"}`，其余返回 `{}`），不执行子钩子、不重复写账本。所有拦截日志统一单写 `.claude/evidence/gate-block.log`（无 `.claude/` 时回落 `.agents/.runtime/gate-block.log`）。
+
 | Antigravity 事件 | Matcher | 桥接与增强行为 |
 |---|---|---|
 | `SessionStart` | `*` | ① 检查 `.agents/.runtime/install.marker` 中断残留；② **毫秒级自愈**：自动补建/修复 `.agents/skills` 软链/Junction，比对 `.agents/.runtime/agents-gen.sha256` 联合指纹按需重跑 `gen-agents.mjs`；③ 转调 `check-evolution`、`session-rules-banner` 与 `recap-on-dirty`（外层未跟踪父 `.git` 时注入 `GIT_CEILING_DIRECTORIES` 并改发边界提示） |
-| `PreInvocation` | `*` | 子代理（`lastUserInput === ""`）直接放行；主 Agent 输入含 `/release-builder` 时前置检查 `.claude/.needs-review`，未清零则经 `injectSteps` 注入醒目阻断警告（补位缺失的 `UserPromptExpansion`）；普通输入按 `(conversationId, sha256)` 去重转调 `detect-feedback-signal` |
-| `PreToolUse` | `run_command` | ① **双壳安全地板（F-05）**：先跑 `ps-floor.mjs` 的 `checkDangerousCommand` 与 `checkSecretExfil`（命中直接 `decision: "deny"`）；② **F-05.1**：`isSafePowerShellEnvCommand` 命中单条安全 `Test-Path .env` / `Copy-Item .env.example .env` 时跳过 POSIX 专用 `secret-exfil-guard` 防误杀；③ 拦截向未 `git init` 外层父仓 `git commit`；④ 自动补齐 `<root>/node_modules/.bin` PATH 并依序跑 `secret-exfil-guard` / `dangerous-pkill-guard` / `pre-commit-check`（支持 `resolveGitCommitRoot`）/ `kill-dev-ports`；⑤ `gh release` / `npm publish` / `docker push` 返回 `force_ask` |
+| `PreInvocation` | `*` | 子代理（`lastUserInput === ""`）直接放行；主 Agent 先消费 `.agents/.runtime/pending-advise.json` 中的跨步 `advise` 提醒队列（TTL 30 min、上限 5 条/会话、内容哈希去重、`stop-gate` 待审类提醒在 `.needs-review` 已清零时自动丢弃）；输入含 `/release-builder` 时前置检查 `.claude/.needs-review` 并按 `(prompt, sorted pending)` 签名 `relSig` 去重（跨轮清空、状态变更立即重发），未清零则经 `injectSteps` 注入醒目阻断警告（补位 `UserPromptExpansion`）；普通输入按 `(conversationId, sha256)` 去重转调 `detect-feedback-signal`（同时清空旧 `relSig`） |
+| `PreToolUse` | `run_command` | ① **双壳安全地板（F-05）**：先跑 `ps-floor.mjs` 的 `checkDangerousCommand` 与 `checkSecretExfilWithMeta`（命中直接 `decision: "deny"` 并附脱敏后的 `命中动词` 与 `触发片段`）；② **经审计安全形态协调**：仅当无危险/密钥违规且命中经审计的 4 类安全形态之一（PowerShell 安全 `.env` 元数据/样例拷贝、非 shell 解释器安全 heredoc、解释器代码串内正则安全豁免、经冒充/参数校验的 `rsync`/`tar` `--exclude`）时跳过上游 POSIX 专用 `secret-exfil-guard.mjs` 防误杀；③ 拦截向未 `git init` 外层父仓 `git commit`；④ 自动补齐 `<root>/node_modules/.bin` PATH 并依序跑 `secret-exfil-guard`（未跳过时）/ `dangerous-pkill-guard` / `pre-commit-check`（支持 `resolveGitCommitRoot`）/ `kill-dev-ports`；⑤ `gh release` / `npm publish` / `docker push` 返回 `force_ask` |
 | `PreToolUse` | `read_file\|view_file` | 就地硬拦 `.env`、私钥与凭据路径读取（对齐 `cc-base` `permissions.deny`） |
-| `PreToolUse` | `write_file\|edit_file\|write_to_file\|replace_file_content` | 硬拦敏感凭据写入 → 归一化为相对 `root` 的 POSIX 路径（F-04）→ 放行 `.agents/**` → 子代理注入 `agent_id` 后转调 `no-direct-code-guard` |
-| `PreToolUse` | `invoke_subagent` | 转换 `TypeName` / `Prompt` / `Role` 为 `Agent` payload 转调 `tdd-gate` |
+| `PreToolUse` | `write_file\|edit_file\|write_to_file\|replace_file_content` | 硬拦敏感凭据写入 → 归一化为相对 `root` 的 POSIX 路径（F-04）→ 放行 `.agents/**` → 子代理注入 `agent_id` 后转调 `no-direct-code-guard`；主 Agent 侧 `exit 0` 的 `advise` 提醒自动入队 `.agents/.runtime/pending-advise.json` 供下次 `PreInvocation` 注入可见 |
+| `PreToolUse` | `invoke_subagent` | 转换 `TypeName` / `Prompt` / `Role` 为 `Agent` payload 转调 `tdd-gate`；主 Agent 侧 `exit 0` 的 `advise` 提醒自动入队 `.agents/.runtime/pending-advise.json` |
 | `PostToolUse` | `run_command` | 非外层未跟踪父 `.git` 时按 `resolveGitCommitRoot` 转调 `auto-push` |
 | `PostToolUse` | `write_file\|edit_file\|write_to_file\|replace_file_content` | 归一相对路径；`.agents/**` 自身豁免 `mark-review-needed` 防污染 `.needs-review`（F-08），其余依次转调 `mark-review-needed` 与 `record-authorship` |
-| `Stop` | `*` | 仅主 Agent 且 `fullyIdle !== false`、`terminationReason === "NO_TOOL_CALL"`、`executionNum < 3` 时调用 `stop-gate` 与 `three-file-sync-gate`；`strict` 档 `block` 转 `decision: "continue"`，`standard`/`fast` 档仅记账提醒 |
+| `Stop` | `*` | 仅主 Agent 且 `fullyIdle !== false`、`terminationReason === "NO_TOOL_CALL"`、`executionNum < 3` 时调用 `stop-gate` 与 `three-file-sync-gate`；`strict` 档 `block` 转 `decision: "continue"`，`standard`/`fast` 档 `systemMessage` 写入 stderr 并入队 `.agents/.runtime/pending-advise.json` 于下次主 Agent `PreInvocation` 透传 |
 
 ## 4. 三层解耦联装与八大安装可靠性保障
 

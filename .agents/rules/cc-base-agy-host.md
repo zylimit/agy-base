@@ -5,7 +5,7 @@ description: Antigravity 宿主适配协议与差异说明（agy-base v3.0.0 纯
 
 # Antigravity 宿主适配补充协议（agy-base v3.0.0）
 
-本文件仅记录 Antigravity（`agy` CLI / Antigravity App / IDE）相对于 Claude Code（`cc-base`）的宿主差异与桥接约定。人设、核心铁律、全流程技能与角色职责唯一真源位于 `.claude/CLAUDE.md`（已由 `.agents/rules/cc-base-claude.md` 通过 `@[CLAUDE.md](../../.claude/CLAUDE.md)` 自动内联；若发现未生效或被截断，先完整读取 `.claude/CLAUDE.md` 再行事）。
+本文件仅记录 Antigravity（`agy` CLI / App / IDE）相对于 `cc-base` 的宿主差异与桥接约定。核心人设、铁律、技能与角色唯一真源位于 `.claude/CLAUDE.md`（由 `.agents/rules/cc-base-claude.md` 自动内联；本文件严禁出现文件内联语法，避免反引号内展开超 24,000 B 截断；若未生效先读取 `.claude/CLAUDE.md`）。
 
 ## 1. 纯软链架构与根目录零文件侵入
 
@@ -26,15 +26,15 @@ description: Antigravity 宿主适配协议与差异说明（agy-base v3.0.0 纯
 
 Antigravity 宿主不提供 `UserPromptExpansion`、`PreCompact`、`PostCompact`、`Notification`、`SubagentStop` 五个事件：
 
-1. **发布前置卡点（补位 `release-gate`）**：用户触发 `/release-builder` 时，`hook-adapter.mjs` 在 `PreInvocation` 自动检查 `.claude/.needs-review` 并在未清零时注入阻断警告；主 Agent 亦须先核查 `.claude/.needs-review` 为 `clean` 且测试全绿后再进入发布流程。
+1. **发布前置卡点（补位 `release-gate`）**：触发 `/release-builder` 时，`hook-adapter.mjs` 在 `PreInvocation` 检查 `.claude/.needs-review`（按提示词与待审清单去重，状态变化即重发）并在未清零时注入阻断警告；主 Agent 亦须先确认 `clean` 且测试全绿再发布。
 2. **上下文压缩前后（补位 `PreCompact` / `PostCompact`）**：压缩前先把关键决策与进展落入 `progress.md`，压缩后先执行 `/recap-project` 恢复上下文再继续。
 3. **子代理回执验收（补位 `SubagentStop`）**：主 Agent 收到子代理回执后主动核对信封字段与客观命令证据，不依赖自动提醒钩子。
 
 ## 4. Hook 桥接、跨平台安全地板与运行边界
 
-- **生命周期桥接**：`.agents/hooks.json` 经 `.agents/scripts/hook-adapter.mjs` 桥接 `.claude/hooks/*.mjs`，自动识别未独立 `git init` 的外层父目录 `.git` 并注入 `GIT_CEILING_DIRECTORIES` 防止串仓误报。
-- **双壳安全地板闸**：`PreToolUse(run_command)` 前置运行 `ps-floor.mjs`（覆盖 Bash / PowerShell / CMD 高危破坏命令与密钥读取外传拦截），并对 `gh release` / `npm publish` / `docker push` 返回 `force_ask`；`read_file` / `write_file` / `edit_file` 就地硬拦 `.env`、私钥与凭据路径。
-- **子代理识别与 `Stop` 熔断**：Antigravity payload 无 `agent_id`；实测主 Agent 在 `PreInvocation` / `PreToolUse` / `PostToolUse` / `Stop` 上 `lastUserInput` 恒非空，子代理恒为 `""`，适配器据此为子代理注入 `agent_id` 并放行子代理 `Stop`。`Stop` 在 `strict` 档真拦续跑（设 `executionNum < 3` 硬熔断防死循环），`standard` / `fast` 档仅记账提醒不空耗轮次。
+- **生命周期桥接与多工作区去重**：`.agents/hooks.json` 经 `.agents/scripts/hook-adapter.mjs` 桥接 `.claude/hooks/*.mjs`，自动识别未独立 `git init` 的外层 `.git` 并注入 `GIT_CEILING_DIRECTORIES`；多工作区打开时非主工作区适配器自动让位，避免重复执行。
+- **双壳安全地板闸**：`PreToolUse(run_command)` 前置运行 `ps-floor.mjs`（覆盖 Bash / PowerShell / CMD 高危破坏命令与密钥外传拦截），并对 `gh release` / `npm publish` / `docker push` 返回 `force_ask`；`read_file` / `write_file` / `edit_file` 就地硬拦 `.env`、私钥与凭据路径。
+- **子代理识别、跨步 `advise` 与 `Stop` 熔断**：Antigravity payload 无 `agent_id`；主 Agent `lastUserInput` 恒非空、子代理恒为 `""`，据此注入 `agent_id` 并放行子代理 `Stop`。`PreToolUse` / `Stop` 的非阻断提醒（`tdd-gate`、`no-direct-code-guard`、`stop-gate`）入队 `.agents/.runtime/pending-advise.json`，于下次主 Agent `PreInvocation` 注入可见（已清零自动丢弃）。`Stop` 在 `strict` 档真拦（`executionNum < 3` 熔断），`standard` / `fast` 档仅提醒不空耗轮次。
 - **同步 `PostToolUse` 与已知边界**：`PostToolUse` 同步阻塞且不回注上下文，不接 `harness-async-verify.mjs`（按需手工跑 `node .claude/harness/harness.mjs verify`）。主 Agent 若在 `run_command` 用 shell 重定向写源码可绕过 `no-direct-code-guard`——这是闸的边界而非许可，写业务源码一律派 `implementer`。
 
 ## 5. 安装、升级与自检

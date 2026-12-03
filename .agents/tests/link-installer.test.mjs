@@ -825,14 +825,94 @@ describe('agy-base Zero-Copy Link Installer & Co-Install Suite', () => {
       const snapAfter = snapshotTreeSha256(path.join(proj, '.claude'));
       assertSnapshotsEqual(snapBefore, snapAfter, '.claude/ after normal uninstall');
 
-      // 4) Pure framework install + uninstall prunes .agents/ completely
+      // 4) Pure framework install + uninstall prunes .agents/ completely (including .agents/.runtime/pending-advise.json)
       const pureProj = path.join(tmpRoot, 'pure-uninstall-proj');
       seedCompliantCcBase(pureProj);
       const snapPureBefore = snapshotTreeSha256(path.join(pureProj, '.claude'));
       assert.equal(runCli(['install', pureProj, '--json']).status, 0);
+      const pendingAdviseFile = path.join(pureProj, '.agents', '.runtime', 'pending-advise.json');
+      fs.mkdirSync(path.dirname(pendingAdviseFile), { recursive: true });
+      fs.writeFileSync(
+        pendingAdviseFile,
+        JSON.stringify({ 'conv-1': { ts: Date.now(), items: [{ source: 'tdd-gate', text: 'remind', sig: 'abc', ts: Date.now() }] } }) + '\n',
+        'utf8',
+      );
+      assert.equal(fs.existsSync(pendingAdviseFile), true);
       assert.equal(runCli(['uninstall', pureProj, '--json']).status, 0);
+      assert.equal(fs.existsSync(pendingAdviseFile), false, 'uninstall must remove .agents/.runtime/pending-advise.json');
       assert.equal(fs.existsSync(path.join(pureProj, '.agents')), false);
       assertSnapshotsEqual(snapPureBefore, snapshotTreeSha256(path.join(pureProj, '.claude')), '.claude/ after pure uninstall');
+    });
+
+    it('P1-5: prints .gitignore reminder on non-dryRun non-json install into unignored git repo, and suppresses on --dry-run, --json, or ignored /.agents/', () => {
+      const gitProj = path.join(tmpRoot, 'p1-5-install-git-advisory');
+      seedCompliantCcBase(gitProj);
+      spawnSync('git', ['init', '-q'], { cwd: gitProj, shell: false, windowsHide: true });
+      spawnSync('git', ['config', 'user.email', 'tester@example.com'], { cwd: gitProj, shell: false, windowsHide: true });
+      spawnSync('git', ['config', 'user.name', 'Tester'], { cwd: gitProj, shell: false, windowsHide: true });
+
+      // 1) --dry-run must NOT emit .gitignore reminder
+      const rDry = runCli(['install', gitProj, '--dry-run']);
+      assert.equal(rDry.status, 0, rDry.stderr);
+      assert.equal(rDry.stderr.includes('.gitignore'), false);
+
+      // 2) --json must NOT emit .gitignore reminder
+      const rJson = runCli(['install', gitProj, '--json']);
+      assert.equal(rJson.status, 0, rJson.stderr);
+      assert.equal(rJson.stderr.includes('.gitignore'), false);
+
+      // 3) Normal human install (non-dryRun, non-json) prints .gitignore reminder to stderr
+      const rHuman = runCli(['install', gitProj]);
+      assert.equal(rHuman.status, 0, rHuman.stderr);
+      assert.match(rHuman.stderr, /\/\.agents\/.*\.gitignore/);
+
+      // 4) Adding `/.agents/` to .gitignore suppresses reminder on subsequent install/upgrade
+      fs.writeFileSync(path.join(gitProj, '.gitignore'), '/.agents/\n', 'utf8');
+      const rIgnored = runCli(['upgrade', gitProj]);
+      assert.equal(rIgnored.status, 0, rIgnored.stderr);
+      assert.equal(rIgnored.stderr.includes('.gitignore'), false);
+
+      // 5) `.agents/*` in .gitignore also suppresses reminder
+      fs.writeFileSync(path.join(gitProj, '.gitignore'), '.agents/*\n', 'utf8');
+      const rStarIgnored = runCli(['upgrade', gitProj]);
+      assert.equal(rStarIgnored.status, 0, rStarIgnored.stderr);
+      assert.equal(rStarIgnored.stderr.includes('.gitignore'), false);
+
+      // 6) F-03 uninitialized child directory inside an outer parent .git repo does NOT emit .gitignore reminder
+      const outerGit = path.join(tmpRoot, 'p1-5-install-f03-outer');
+      const childProj = path.join(outerGit, 'untracked-child');
+      fs.mkdirSync(childProj, { recursive: true });
+      spawnSync('git', ['init', '-q'], { cwd: outerGit, shell: false, windowsHide: true });
+      seedCompliantCcBase(childProj);
+      const rF03 = runCli(['install', childProj]);
+      assert.equal(rF03.status, 0, rF03.stderr);
+      assert.equal(rF03.stderr.includes('.gitignore'), false);
+    });
+
+    it('P2-6: agy-base.mjs doctor --source-check and setup.sh doctor --source-check succeed from external cwd', () => {
+      // Create an unrelated downstream project (with its own .agents/) as an adversarial external cwd
+      const unrelatedProj = path.join(tmpRoot, 'p2-6-unrelated-cwd');
+      seedCompliantCcBase(unrelatedProj);
+      assert.equal(runCli(['install', unrelatedProj, '--json']).status, 0);
+
+      for (const externalCwd of [os.tmpdir(), unrelatedProj]) {
+        const cliDoc = runCli(['doctor', '--source-check', '--json'], { cwd: externalCwd });
+        assert.equal(cliDoc.status, 0, `agy-base doctor --source-check failed from ${externalCwd}: ${cliDoc.stderr}`);
+        assert.equal(cliDoc.json?.ok, true);
+        assert.equal(cliDoc.json?.mode, 'source');
+        assert.equal(path.resolve(cliDoc.json?.detail?.root || ''), path.resolve(REPO_ROOT));
+      }
+
+      if (process.platform !== 'win32') {
+        const shDoc = spawnSync('sh', [path.join(REPO_ROOT, 'setup.sh'), 'doctor', '--source-check'], {
+          cwd: os.tmpdir(),
+          encoding: 'utf8',
+          shell: false,
+          windowsHide: true,
+        });
+        assert.equal(shDoc.status, 0, `setup.sh doctor --source-check failed from tmpdir: ${shDoc.stderr}`);
+        assert.match(shDoc.stdout, /doctor\(source\):\s*通过/);
+      }
     });
   });
 });

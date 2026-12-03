@@ -1313,7 +1313,7 @@ export function runUninstall(targetDir, opts = {}) {
     const rtDir = path.join(agentsDir, '.runtime');
     const rtLst = safeLstat(rtDir);
     if (rtLst && !rtLst.isSymbolicLink() && rtLst.isDirectory()) {
-      for (const rtName of ['agents-gen.sha256', 'agy-last-prompt.json', 'gate-block.log', 'install.lock', 'install.marker']) {
+      for (const rtName of ['agents-gen.sha256', 'agy-last-prompt.json', 'pending-advise.json', 'gate-block.log', 'install.lock', 'install.marker']) {
         const rp = path.join(rtDir, rtName);
         const rlst = safeLstat(rp);
         if (rlst?.isSymbolicLink()) unlinkSymlinkOrJunctionSafe(rp);
@@ -1335,6 +1335,64 @@ export function runUninstall(targetDir, opts = {}) {
 // ---------------------------------------------------------------------------
 // Reporting, pack-check, and release (with `--bundle-cc`)
 // ---------------------------------------------------------------------------
+
+function sameRealPathDir(a, b) {
+  try {
+    const ra = fs.realpathSync.native ? fs.realpathSync.native(a) : fs.realpathSync(a);
+    const rb = fs.realpathSync.native ? fs.realpathSync.native(b) : fs.realpathSync(b);
+    const pa = toPosix(ra).replace(/\/+$/, '') || '/';
+    const pb = toPosix(rb).replace(/\/+$/, '') || '/';
+    return process.platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+  } catch {
+    return false;
+  }
+}
+
+function shouldSuggestGitignoreAgents(targetDir) {
+  try {
+    const absTarget = path.resolve(targetDir);
+    const topRes = spawnSync('git', ['-C', absTarget, 'rev-parse', '--show-toplevel'], {
+      shell: false,
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    const topLevel = topRes.status === 0 ? String(topRes.stdout || '').trim() : '';
+    if (!topLevel) return false;
+    if (!sameRealPathDir(topLevel, absTarget)) {
+      const trkSub = spawnSync('git', ['-C', absTarget, 'ls-files', '--error-unmatch', '.'], {
+        shell: false,
+        windowsHide: true,
+        encoding: 'utf8',
+        timeout: 3000,
+      });
+      if (trkSub.status !== 0) return false;
+    }
+    const ignDir = spawnSync('git', ['-C', absTarget, 'check-ignore', '-q', '.agents'], {
+      shell: false,
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    if (ignDir.status === 0) return false;
+    const ignHooks = spawnSync('git', ['-C', absTarget, 'check-ignore', '-q', '.agents/hooks.json'], {
+      shell: false,
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    if (ignHooks.status === 0) return false;
+    const trk = spawnSync('git', ['-C', absTarget, 'ls-files', '.agents'], {
+      shell: false,
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    return trk.status === 0 && String(trk.stdout || '').trim() === '';
+  } catch {
+    return false;
+  }
+}
 
 function printInstallReport(res, cmd, jsonMode) {
   if (jsonMode) {
@@ -1398,6 +1456,12 @@ function printInstallReport(res, cmd, jsonMode) {
   if (res.pendingCcBase) {
     process.stderr.write(
       'setup: 提示——当前目标尚未安装上游 cc-base (.claude/)；已装入 .agents/ 桥接壳，后续装入 cc-base 后重跑 setup 或启动 agy 会话将由 SessionStart 自动补建软链与生成子代理。\n',
+    );
+  }
+
+  if (shouldSuggestGitignoreAgents(res.target)) {
+    process.stderr.write(
+      'setup: 建议将 /.agents/ 加入 .gitignore（避免 Antigravity 补丁器对 .agents/skills 软链报 E repo.go:478 及 three-file-sync-gate 误报）。\n',
     );
   }
 
@@ -1990,7 +2054,9 @@ function main() {
     }
 
     case 'doctor': {
-      const target = resolveTargetArg(kv, positional, 'doctor');
+      const target = (flags.has('source-check') && !kv.target && positional.length === 0)
+        ? FRAMEWORK_ROOT
+        : resolveTargetArg(kv, positional, 'doctor');
       const v = validateTargetPath(target);
       if (!v.ok) {
         process.stderr.write(`doctor: ${v.message}\n`);
