@@ -589,12 +589,19 @@ describe('Antigravity Bridge Suite (gen-agents.mjs, hook-adapter.mjs & doctor.mj
       });
       assert.equal(subAbs.json?.decision, 'allow');
 
-      // Main Agent writing `.agents/` self file -> ALLOWED
-      const agySelf = invokeHookAdapter(proj, 'PreToolUse', {
-        lastUserInput: 'adjust local config',
-        toolCall: { name: 'write_file', args: { Path: path.join(proj, '.agents', 'local', 'helper.ts') } },
-      });
-      assert.equal(agySelf.json?.decision, 'allow');
+      // Main Agent writing host framework directories (`.agents/`, `.codex/`, `.opencode/`, `.muse/`) -> ALLOWED
+      for (const hostPath of [
+        path.join(proj, '.agents', 'local', 'helper.ts'),
+        path.join(proj, '.codex', 'bridge', 'src', 'helper.ts'),
+        path.join(proj, '.opencode', 'lib', 'plugin.ts'),
+        path.join(proj, '.muse', 'src', 'adapter.ts'),
+      ]) {
+        const hostSelf = invokeHookAdapter(proj, 'PreToolUse', {
+          lastUserInput: 'adjust local config',
+          toolCall: { name: 'write_file', args: { Path: hostPath } },
+        });
+        assert.equal(hostSelf.json?.decision, 'allow', `Expected allow for host framework path: ${hostPath}`);
+      }
 
       // F-04 end-to-end + unit verification: project located inside an ancestor named `services/`
       // must normalize paths relative to `servicesApp` so `docs/spec.txt` is NOT falsely blocked by `/services/`!
@@ -707,16 +714,21 @@ describe('Antigravity Bridge Suite (gen-agents.mjs, hook-adapter.mjs & doctor.mj
       const needsReviewFile = path.join(proj, '.claude', '.needs-review');
       fs.rmSync(needsReviewFile, { force: true });
 
-      // Write inside .agents/ (both relative and absolute) -> must NOT mark .needs-review
-      invokeHookAdapter(proj, 'PostToolUse', {
-        lastUserInput: '',
-        toolCall: { name: 'write_file', args: { Path: '.agents/scripts/custom-tool.js' } },
-      });
-      invokeHookAdapter(proj, 'PostToolUse', {
-        lastUserInput: '',
-        toolCall: { name: 'write_to_file', args: { TargetFile: path.join(proj, '.agents', 'local', 'state.ts') } },
-      });
-      assert.equal(fs.existsSync(needsReviewFile), false, '.agents/ writes must never create .claude/.needs-review');
+      // Write inside host framework dirs (`.agents/`, `.codex/`, `.opencode/`, `.muse/`) -> must NOT mark .needs-review
+      for (const relOrAbs of [
+        '.agents/scripts/custom-tool.js',
+        path.join(proj, '.agents', 'local', 'state.ts'),
+        '.codex/bridge/hook-adapter.mjs',
+        path.join(proj, '.codex', 'local', 'helper.ts'),
+        '.opencode/plugin/hook.ts',
+        path.join(proj, '.muse', 'scripts', 'adapter.ts'),
+      ]) {
+        invokeHookAdapter(proj, 'PostToolUse', {
+          lastUserInput: '',
+          toolCall: { name: 'write_to_file', args: { TargetFile: relOrAbs } },
+        });
+      }
+      assert.equal(fs.existsSync(needsReviewFile), false, 'host framework writes must never create .claude/.needs-review');
 
       // Write business source file `src/order-service.ts` -> MUST mark .needs-review
       invokeHookAdapter(proj, 'PostToolUse', {
