@@ -2081,11 +2081,28 @@ describe('Antigravity Bridge Suite (gen-agents.mjs, hook-adapter.mjs & doctor.mj
         toolCall: { name: 'run_command', args: { CommandLine: 'pkill -f node' } },
       }, workerEnv);
       assert.equal(pkillCmd.json?.decision, 'deny');
-      const pubAsk = invokeHookAdapter(proj, 'PreToolUse', {
+      const secretCatCmd = invokeHookAdapter(proj, 'PreToolUse', {
+        lastUserInput: 'dump env',
+        toolCall: { name: 'run_command', args: { CommandLine: 'cat .env' } },
+      }, workerEnv);
+      assert.equal(secretCatCmd.json?.decision, 'deny');
+      const secretPsCmd = invokeHookAdapter(proj, 'PreToolUse', {
+        lastUserInput: 'dump env ps',
+        toolCall: { name: 'run_command', args: { CommandLine: 'Get-Content .env' } },
+      }, workerEnv);
+      assert.equal(secretPsCmd.json?.decision, 'deny');
+      const pubDeny = invokeHookAdapter(proj, 'PreToolUse', {
         lastUserInput: 'pub',
         toolCall: { name: 'run_command', args: { CommandLine: 'npm publish' } },
       }, workerEnv);
-      assert.equal(pubAsk.json?.decision, 'force_ask');
+      assert.equal(pubDeny.json?.decision, 'deny', 'CCB worker must deny external publish instead of force_ask (prevents unattended pane deadlock)');
+      assert.match(pubDeny.json?.reason || '', /READY-TO-PUBLISH\.md/);
+
+      const pubNonWorker = invokeHookAdapter(proj, 'PreToolUse', {
+        lastUserInput: 'pub',
+        toolCall: { name: 'run_command', args: { CommandLine: 'npm publish' } },
+      }, { CCB_BASE_ROLE: 'commander' });
+      assert.equal(pubNonWorker.json?.decision, 'force_ask', 'Non-worker keeps force_ask for external publish');
 
       const writeSrc = invokeHookAdapter(proj, 'PreToolUse', {
         lastUserInput: 'code',

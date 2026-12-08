@@ -962,6 +962,12 @@ function handlePreToolUse(root, ev, rawStdin, gs, ceilingValue) {
     }
 
     if (ASK_PUBLISH_RE.test(cmd)) {
+      if (isCcbWorker()) {
+        const reason = '⛔ [agy-publish-guard] CCB Worker 无人值守模式禁止直接触发外部不可逆发布（gh release / npm publish / docker push）及审批弹窗：请落盘 READY-TO-PUBLISH.md 交回 Commander / 次日人工放行。';
+        appendGateBlockLog(root, 'agy-publish-guard', reason);
+        emit({ decision: 'deny', reason });
+        return;
+      }
       emit({
         decision: 'force_ask',
         reason: 'HIGH 档发布命令（gh release / npm publish / docker push），对齐 cc-base permissions.ask，须用户显式批准。',
