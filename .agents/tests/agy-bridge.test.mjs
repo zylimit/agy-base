@@ -2141,5 +2141,50 @@ describe('Antigravity Bridge Suite (gen-agents.mjs, hook-adapter.mjs & doctor.mj
       }, workerEnv);
       assert.equal(stop.json?.decision, 'allow');
     });
+
+    it('worktree symlink executes isMain, isolates OWN_ROOT to worktree, and injects CCB shared + agent memory on SessionStart', () => {
+      const mainProj = path.join(tmpRoot, 'ccb-wt-main');
+      seedBridgeProject(mainProj);
+      fs.mkdirSync(path.join(mainProj, '.ccb', 'agents', 'tester1'), { recursive: true });
+      fs.writeFileSync(path.join(mainProj, '.ccb', 'ccb_memory.md'), '# CCB Shared Constitution\nNO_ASK_QUESTION_RULE\n', 'utf8');
+      fs.writeFileSync(path.join(mainProj, '.ccb', 'agents', 'tester1', 'memory.md'), '# Role Memory: tester1\nTESTER1_INDEPENDENT_RULE\n', 'utf8');
+
+      // Simulate ccb-base worktree-link entry-level symlinks inside line1 worktree
+      const wt = path.join(mainProj, '.ccb', 'workspaces', 'groups', 'line1');
+      fs.mkdirSync(path.join(wt, '.agents'), { recursive: true });
+      fs.mkdirSync(path.join(wt, '.claude'), { recursive: true });
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+      fs.symlinkSync(path.join(mainProj, '.agents', 'scripts'), path.join(wt, '.agents', 'scripts'), linkType);
+      fs.symlinkSync(path.join(mainProj, '.claude', 'hooks'), path.join(wt, '.claude', 'hooks'), linkType);
+      fs.symlinkSync(path.join(mainProj, '.claude', 'skills'), path.join(wt, '.claude', 'skills'), linkType);
+      fs.symlinkSync(path.join(mainProj, '.claude', 'agents'), path.join(wt, '.claude', 'agents'), linkType);
+
+      const wtAdapter = path.join(wt, '.agents', 'scripts', 'hook-adapter.mjs');
+      const env = {
+        CCB_BASE_ROLE: 'worker',
+        CCB_CALLER_ACTOR: 'tester1',
+        CCB_CALLER_PROJECT_ROOT: mainProj,
+      };
+
+      // SessionStart invoked through symlink (no cwd/workspacePaths) -> must execute isMain and inject CCB memories!
+      const start = invokeAdapterAt(wtAdapter, wt, 'SessionStart', {}, env);
+      assert.equal(start.status, 0);
+      const startText = start.json?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+      assert.match(startText, /NO_ASK_QUESTION_RULE/);
+      assert.match(startText, /TESTER1_INDEPENDENT_RULE/);
+
+      // PostToolUse invoked through symlink with empty cwd -> OWN_ROOT resolves to wt, marking wt/.claude/.needs-review ONLY!
+      const mainReview = path.join(mainProj, '.claude', '.needs-review');
+      const wtReview = path.join(wt, '.claude', '.needs-review');
+      fs.rmSync(mainReview, { force: true });
+      fs.rmSync(wtReview, { force: true });
+      const post = invokeAdapterAt(wtAdapter, wt, 'PostToolUse', {
+        lastUserInput: '',
+        toolCall: { name: 'write_file', args: { Path: path.join(wt, 'src', 'wt-only.ts') } },
+      }, env);
+      assert.equal(post.status, 0);
+      assert.equal(fs.existsSync(mainReview), false, 'worktree write must NEVER leak into main .needs-review');
+      assert.match(fs.readFileSync(wtReview, 'utf8'), /src\/wt-only\.ts/);
+    });
   });
 });

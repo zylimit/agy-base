@@ -27,7 +27,11 @@ import {
   checkSecretExfilWithMeta,
 } from './ps-floor.mjs';
 
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const META_SCRIPT_PATH = fileURLToPath(import.meta.url);
+const INVOKED_SCRIPT_PATH = (process.argv[1] && path.basename(process.argv[1]) === path.basename(META_SCRIPT_PATH))
+  ? path.resolve(process.argv[1])
+  : META_SCRIPT_PATH;
+const SCRIPT_DIR = path.dirname(INVOKED_SCRIPT_PATH);
 const OWN_ROOT = path.resolve(SCRIPT_DIR, '..', '..');
 const STDIN_WAIT_MAX_MS = 3000;
 const STDIN_RETRY_MS = 5;
@@ -474,6 +478,51 @@ export function isCcbWorker(env = process.env) {
   return String(env?.CCB_BASE_ROLE || '').trim().toLowerCase() === 'worker';
 }
 
+const CCB_MEMORY_MAX_BYTES = 6144;
+
+function findCcbDir(root, env = process.env) {
+  const explicitRoot = String(env?.CCB_CALLER_PROJECT_ROOT || '').trim();
+  if (explicitRoot) {
+    const candidate = path.join(path.resolve(explicitRoot), '.ccb');
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) return candidate;
+  }
+  let cur = path.resolve(String(root || OWN_ROOT));
+  for (let depth = 0; depth < 8; depth += 1) {
+    const candidate = path.join(cur, '.ccb');
+    if (fs.existsSync(path.join(candidate, 'ccb_memory.md'))) return candidate;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+export function loadCcbMemoryMessages(root, env = process.env) {
+  const actor = String(env?.CCB_CALLER_ACTOR || '').trim();
+  const role = String(env?.CCB_BASE_ROLE || '').trim();
+  if (!actor && !role) return [];
+  const ccbDir = findCcbDir(root, env);
+  if (!ccbDir) return [];
+  const out = [];
+  const readBounded = (filePath) => {
+    try {
+      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return '';
+      const raw = fs.readFileSync(filePath, 'utf8').trim();
+      if (!raw) return '';
+      return raw.length > CCB_MEMORY_MAX_BYTES ? raw.slice(0, CCB_MEMORY_MAX_BYTES) + '\n...(truncated)' : raw;
+    } catch {
+      return '';
+    }
+  };
+  const shared = readBounded(path.join(ccbDir, 'ccb_memory.md'));
+  if (shared) out.push(shared);
+  if (actor && /^[A-Za-z0-9._-]+$/.test(actor)) {
+    const priv = readBounded(path.join(ccbDir, 'agents', actor, 'memory.md'));
+    if (priv) out.push(priv);
+  }
+  return out;
+}
+
 function normalizeForSecretCheck(rawPath, root) {
   return normalizeWriteTarget(rawPath, root);
 }
@@ -764,6 +813,8 @@ function handleSessionStart(root, gs, ceilingValue) {
   selfHealGeneratedAgents(root);
 
   const worker = isCcbWorker();
+  const ccbMemoryMsgs = loadCcbMemoryMessages(root);
+  if (ccbMemoryMsgs.length) msgs.push(...ccbMemoryMsgs);
   const hasCcHooks = fs.existsSync(path.join(root, '.claude', 'hooks'));
   if (!hasCcHooks) {
     msgs.push('⚠️ 当前项目尚未安装上游 cc-base（缺失 .claude/hooks），已加载 .agents/ 桥接壳；装入 cc-base 后下次会话将自动完成链接与子代理自愈。');
@@ -1104,7 +1155,10 @@ function handleStop(root, ev, gs, ceilingValue) {
   }
 }
 
-const isMain = process.argv[1] && path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
+const isMain = Boolean(
+  process.argv[1] &&
+  resolveRealOrSelf(META_SCRIPT_PATH) === resolveRealOrSelf(process.argv[1]),
+);
 if (isMain) {
   const rawStdin = readStdinRaw();
   const ev = parseStdinJson(rawStdin);
