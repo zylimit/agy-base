@@ -464,7 +464,7 @@ export function normalizeWriteTarget(rawPath, root) {
   return path.posix.normalize(posixRaw).replace(/^(?:\.\/)+/, '');
 }
 
-const FOUR_HOST_HIDDEN_DIR_RE = /^\.(?:claude|cac|agents|cursor|codex|opencode|muse|ccb)(?:\/|$)/;
+const FOUR_HOST_HIDDEN_DIR_RE = /^\.(?:claude|cac|agents|cursor|codex|opencode|muse|ccb(?:-base)?)(?:\/|$)/;
 
 function isHostFrameworkPath(normPath) {
   return FOUR_HOST_HIDDEN_DIR_RE.test(normPath);

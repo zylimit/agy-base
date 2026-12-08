@@ -596,6 +596,7 @@ describe('Antigravity Bridge Suite (gen-agents.mjs, hook-adapter.mjs & doctor.mj
         path.join(proj, '.opencode', 'lib', 'plugin.ts'),
         path.join(proj, '.muse', 'src', 'adapter.ts'),
         path.join(proj, '.ccb', 'bridge', 'src', 'doctor.ts'),
+        path.join(proj, '.ccb-base', 'bridge', 'src', 'doctor.ts'),
       ]) {
         const hostSelf = invokeHookAdapter(proj, 'PreToolUse', {
           lastUserInput: 'adjust local config',

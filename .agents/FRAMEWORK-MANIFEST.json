@@ -35,8 +35,8 @@
     },
     {
       "path": ".agents/scripts/hook-adapter.mjs",
-      "sha256": "386e21a111939c09b50972a86db5dba8b2482378b72fe4d3ab7ac0bdaeff6d69",
-      "bytes": 41929
+      "sha256": "40f6fc94cc43dacd9337be228206a88c3af31f8a3697d2fe9cf7aa647163cdff",
+      "bytes": 41939
     },
     {
       "path": ".agents/scripts/ps-floor.mjs",
