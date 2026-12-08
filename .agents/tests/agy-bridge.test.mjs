@@ -589,12 +589,13 @@ describe('Antigravity Bridge Suite (gen-agents.mjs, hook-adapter.mjs & doctor.mj
       });
       assert.equal(subAbs.json?.decision, 'allow');
 
-      // Main Agent writing host framework directories (`.agents/`, `.codex/`, `.opencode/`, `.muse/`) -> ALLOWED
+      // Main Agent writing host framework directories (`.agents/`, `.codex/`, `.opencode/`, `.muse/`, `.ccb/`) -> ALLOWED
       for (const hostPath of [
         path.join(proj, '.agents', 'local', 'helper.ts'),
         path.join(proj, '.codex', 'bridge', 'src', 'helper.ts'),
         path.join(proj, '.opencode', 'lib', 'plugin.ts'),
         path.join(proj, '.muse', 'src', 'adapter.ts'),
+        path.join(proj, '.ccb', 'bridge', 'src', 'doctor.ts'),
       ]) {
         const hostSelf = invokeHookAdapter(proj, 'PreToolUse', {
           lastUserInput: 'adjust local config',
@@ -714,7 +715,7 @@ describe('Antigravity Bridge Suite (gen-agents.mjs, hook-adapter.mjs & doctor.mj
       const needsReviewFile = path.join(proj, '.claude', '.needs-review');
       fs.rmSync(needsReviewFile, { force: true });
 
-      // Write inside host framework dirs (`.agents/`, `.codex/`, `.opencode/`, `.muse/`) -> must NOT mark .needs-review
+      // Write inside host framework dirs (`.agents/`, `.codex/`, `.opencode/`, `.muse/`, `.ccb/`) -> must NOT mark .needs-review
       for (const relOrAbs of [
         '.agents/scripts/custom-tool.js',
         path.join(proj, '.agents', 'local', 'state.ts'),
@@ -722,6 +723,8 @@ describe('Antigravity Bridge Suite (gen-agents.mjs, hook-adapter.mjs & doctor.mj
         path.join(proj, '.codex', 'local', 'helper.ts'),
         '.opencode/plugin/hook.ts',
         path.join(proj, '.muse', 'scripts', 'adapter.ts'),
+        '.ccb/ccb.config',
+        path.join(proj, '.ccb', 'bridge', 'doctor.mjs'),
       ]) {
         invokeHookAdapter(proj, 'PostToolUse', {
           lastUserInput: '',
@@ -2021,6 +2024,104 @@ describe('Antigravity Bridge Suite (gen-agents.mjs, hook-adapter.mjs & doctor.mj
       });
       assert.deepEqual(ord2.json, {}, 'Reordered identical .needs-review lines within the same turn must deduplicate');
       assert.equal(countLines(evidenceLog), 3);
+    });
+
+    it('CCB_BASE_ROLE=worker skips commander-only gates while keeping safety floor, review accounting, and /release-builder gate', () => {
+      const proj = path.join(tmpRoot, 'ccb-worker-role');
+      seedBridgeProject(proj);
+      spawnSync('git', ['init', '-q'], { cwd: proj });
+      spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: proj });
+      spawnSync('git', ['config', 'user.name', 'Test'], { cwd: proj });
+      fs.mkdirSync(path.join(proj, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(proj, 'src', 'index.ts'), 'export const x = 1;\n', 'utf8');
+      spawnSync('git', ['add', '-A'], { cwd: proj });
+      spawnSync('git', ['commit', '-qm', 'init'], { cwd: proj });
+      fs.writeFileSync(path.join(proj, 'src', 'index.ts'), 'export const x = 2;\n', 'utf8');
+
+      // Seed feedback index & strict profile so commander-only hooks would trigger if not skipped
+      fs.mkdirSync(path.join(proj, '.claude', 'feedback'), { recursive: true });
+      fs.writeFileSync(path.join(proj, '.claude', 'feedback', 'FEEDBACK-INDEX.md'), '# Feedback\n- [a](a.md) — desc\n', 'utf8');
+      fs.mkdirSync(path.join(proj, '.claude', 'harness'), { recursive: true });
+      fs.writeFileSync(path.join(proj, '.claude', 'harness', 'profile.json'), JSON.stringify({ default: 'strict', hooks: {} }), 'utf8');
+      fs.writeFileSync(path.join(proj, '.claude', '.needs-review'), 'src/index.ts\n', 'utf8');
+
+      const workerEnv = { CCB_BASE_ROLE: 'worker' };
+
+      // SessionStart: skips check-evolution and recap-on-dirty
+      const start = invokeHookAdapter(proj, 'SessionStart', {}, workerEnv);
+      const startMsg = start.json?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+      assert.doesNotMatch(startMsg, /待处理 feedback|recap-project/);
+
+      // PreInvocation: skips detect-feedback-signal, keeps /release-builder gate
+      const fb = invokeHookAdapter(proj, 'PreInvocation', {
+        conversationId: 'conv-worker-1',
+        lastUserInput: '你搞错了，不是这样',
+      }, workerEnv);
+      assert.deepEqual(fb.json, {});
+
+      const rel = invokeHookAdapter(proj, 'PreInvocation', {
+        conversationId: 'conv-worker-2',
+        lastUserInput: '/release-builder v1.0',
+      }, workerEnv);
+      assert.match(rel.json?.injectSteps?.[0]?.systemMessage?.systemMessage || '', /⛔ \[agy-release-gate\]/);
+
+      // PreToolUse: safety floors still deny; no-direct-code-guard & tdd-gate skipped
+      const secRead = invokeHookAdapter(proj, 'PreToolUse', {
+        lastUserInput: 'read env',
+        toolCall: { name: 'read_file', args: { Path: '.env' } },
+      }, workerEnv);
+      assert.equal(secRead.json?.decision, 'deny');
+      const dangerCmd = invokeHookAdapter(proj, 'PreToolUse', {
+        lastUserInput: 'clean',
+        toolCall: { name: 'run_command', args: { CommandLine: 'Remove-Item -Recurse -Force C:\\' } },
+      }, workerEnv);
+      assert.equal(dangerCmd.json?.decision, 'deny');
+      const pkillCmd = invokeHookAdapter(proj, 'PreToolUse', {
+        lastUserInput: 'kill',
+        toolCall: { name: 'run_command', args: { CommandLine: 'pkill -f node' } },
+      }, workerEnv);
+      assert.equal(pkillCmd.json?.decision, 'deny');
+      const pubAsk = invokeHookAdapter(proj, 'PreToolUse', {
+        lastUserInput: 'pub',
+        toolCall: { name: 'run_command', args: { CommandLine: 'npm publish' } },
+      }, workerEnv);
+      assert.equal(pubAsk.json?.decision, 'force_ask');
+
+      const writeSrc = invokeHookAdapter(proj, 'PreToolUse', {
+        lastUserInput: 'code',
+        toolCall: { name: 'write_file', args: { Path: path.join(proj, 'src', 'feature.ts') } },
+      }, workerEnv);
+      assert.equal(writeSrc.json?.decision, 'allow');
+
+      const subTdd = invokeHookAdapter(proj, 'PreToolUse', {
+        lastUserInput: 'fix',
+        toolCall: { name: 'invoke_subagent', args: { TypeName: 'implementer', Prompt: '修线上 bug：崩溃' } },
+      }, workerEnv);
+      assert.equal(subTdd.json?.decision, 'allow');
+
+      // PostToolUse: marks .needs-review for src/ but exempts .ccb/
+      const needsReview = path.join(proj, '.claude', '.needs-review');
+      fs.rmSync(needsReview, { force: true });
+      invokeHookAdapter(proj, 'PostToolUse', {
+        lastUserInput: 'cfg',
+        toolCall: { name: 'write_file', args: { Path: '.ccb/ccb.config' } },
+      }, workerEnv);
+      assert.equal(fs.existsSync(needsReview), false);
+      invokeHookAdapter(proj, 'PostToolUse', {
+        lastUserInput: 'code',
+        toolCall: { name: 'write_file', args: { Path: path.join(proj, 'src', 'worker-feature.ts') } },
+      }, workerEnv);
+      assert.match(fs.readFileSync(needsReview, 'utf8'), /src\/worker-feature\.ts/);
+
+      // Stop: worker allows immediately even with pending .needs-review in strict mode
+      const stop = invokeHookAdapter(proj, 'Stop', {
+        conversationId: 'conv-worker-3',
+        lastUserInput: 'done',
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        executionNum: 1,
+      }, workerEnv);
+      assert.equal(stop.json?.decision, 'allow');
     });
   });
 });

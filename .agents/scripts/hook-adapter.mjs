@@ -464,10 +464,14 @@ export function normalizeWriteTarget(rawPath, root) {
   return path.posix.normalize(posixRaw).replace(/^(?:\.\/)+/, '');
 }
 
-const FOUR_HOST_HIDDEN_DIR_RE = /^\.(?:claude|cac|agents|cursor|codex|opencode|muse)(?:\/|$)/;
+const FOUR_HOST_HIDDEN_DIR_RE = /^\.(?:claude|cac|agents|cursor|codex|opencode|muse|ccb)(?:\/|$)/;
 
 function isHostFrameworkPath(normPath) {
   return FOUR_HOST_HIDDEN_DIR_RE.test(normPath);
+}
+
+export function isCcbWorker(env = process.env) {
+  return String(env?.CCB_BASE_ROLE || '').trim().toLowerCase() === 'worker';
 }
 
 function normalizeForSecretCheck(rawPath, root) {
@@ -759,14 +763,15 @@ function handleSessionStart(root, gs, ceilingValue) {
   selfHealSkillsLink(root);
   selfHealGeneratedAgents(root);
 
+  const worker = isCcbWorker();
   const hasCcHooks = fs.existsSync(path.join(root, '.claude', 'hooks'));
   if (!hasCcHooks) {
     msgs.push('⚠️ 当前项目尚未安装上游 cc-base（缺失 .claude/hooks），已加载 .agents/ 桥接壳；装入 cc-base 后下次会话将自动完成链接与子代理自愈。');
   } else {
-    for (const [name, timeout] of [
-      ['check-evolution', 10000],
-      ['session-rules-banner', 5000],
-    ]) {
+    const startHooks = worker
+      ? [['session-rules-banner', 5000]]
+      : [['check-evolution', 10000], ['session-rules-banner', 5000]];
+    for (const [name, timeout] of startHooks) {
       const r = runClaudeHook(root, name, { source: 'startup' }, timeout, ceilingValue);
       msgs.push(...extractContext(r.json));
     }
@@ -775,7 +780,7 @@ function handleSessionStart(root, gs, ceilingValue) {
       msgs.push(
         'ℹ️ Git 边界提示：当前目录尚未独立执行 git init（检测到外层父目录存在 Git 仓库，已启用 GIT_CEILING_DIRECTORIES 隔离防串仓）。后续如需提交，请先在当前项目根目录执行 git init。',
       );
-    } else {
+    } else if (!worker) {
       const r = runClaudeHook(root, 'recap-on-dirty', { source: 'startup' }, 5000, ceilingValue);
       msgs.push(...extractContext(r.json));
     }
@@ -821,7 +826,7 @@ function handlePreInvocation(root, ev, ceilingValue) {
         msgs.push(RELEASE_REMINDER_CTX);
       }
     }
-  } else if (shouldRunPromptCheck(root, ev.conversationId, prompt)) {
+  } else if (!isCcbWorker() && shouldRunPromptCheck(root, ev.conversationId, prompt)) {
     const r = runClaudeHook(root, 'detect-feedback-signal', { prompt }, 5000, ceilingValue);
     msgs.push(...extractContext(r.json));
   }
@@ -875,7 +880,7 @@ function handlePreToolUse(root, ev, rawStdin, gs, ceilingValue) {
       return;
     }
     const normPath = normalizeWriteTarget(rawFilePath, root);
-    if (isHostFrameworkPath(normPath)) {
+    if (isHostFrameworkPath(normPath) || isCcbWorker()) {
       emit({ decision: 'allow' });
       return;
     }
@@ -968,6 +973,10 @@ function handlePreToolUse(root, ev, rawStdin, gs, ceilingValue) {
   }
 
   if (toolName === 'invoke_subagent') {
+    if (isCcbWorker()) {
+      emit({ decision: 'allow' });
+      return;
+    }
     const payload = {
       tool_name: 'Agent',
       tool_input: {
@@ -1002,6 +1011,10 @@ function handlePostToolUse(root, ev, gs, ceilingValue) {
   const agentFields = subagent ? { agent_id: String(ev.conversationId || 'subagent') } : {};
 
   if (toolName === 'run_command') {
+    if (isCcbWorker()) {
+      emit({});
+      return;
+    }
     const cmd = String(args.CommandLine || args.command || '');
     const commitRoot = resolveGitCommitRoot(cmd, root);
     if (commitRoot === root && gs.inheritedParentGit) {
@@ -1038,6 +1051,10 @@ function handlePostToolUse(root, ev, gs, ceilingValue) {
 }
 
 function handleStop(root, ev, gs, ceilingValue) {
+  if (isCcbWorker()) {
+    emit({ decision: 'allow' });
+    return;
+  }
   if (isSubagentEvent(ev)) {
     emit({ decision: 'allow' });
     return;
